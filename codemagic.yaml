@@ -1,0 +1,53 @@
+workflows:
+  ios-unsigned:
+    name: OpenZilo unsigned iOS
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Prepare native dependencies and Xcode project
+        script: |
+          set -euo pipefail
+          command -v xcodegen || brew install xcodegen
+          if ! command -v rustup >/dev/null; then
+            brew install rustup
+            export PATH="$(brew --prefix rustup)/bin:$PATH"
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          scripts/bootstrap.sh
+      - name: Test OpenZiloKit on an available iPhone simulator
+        script: |
+          set -euo pipefail
+          mkdir -p "$CM_BUILD_DIR/output"
+          udid=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          for runtime in sorted(devices, reverse=True):
+              if "iOS" in runtime:
+                  for device in devices[runtime]:
+                      if device["name"].startswith("iPhone"):
+                          print(device["udid"])
+                          sys.exit(0)
+          sys.exit("No iPhone simulator available")')
+          cd OpenZiloKit
+          xcodebuild test -scheme OpenZiloKit-Package -destination "id=$udid" -resultBundlePath "$CM_BUILD_DIR/output/Tests.xcresult" CODE_SIGNING_ALLOWED=NO
+      - name: Build simulator app and keyboard
+        script: |
+          set -euo pipefail
+          xcodebuild build -project OpenZilo.xcodeproj -scheme OpenZilo -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath "$CM_BUILD_DIR/Sim" CODE_SIGNING_ALLOWED=NO
+          cd "$CM_BUILD_DIR/Sim/Build/Products/Debug-iphonesimulator"
+          ditto -c -k --keepParent OpenZilo.app "$CM_BUILD_DIR/output/OpenZilo-simulator.zip"
+      - name: Package unsigned device build
+        script: |
+          set -euo pipefail
+          xcodebuild build -project OpenZilo.xcodeproj -scheme OpenZilo -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$CM_BUILD_DIR/Device" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          mkdir -p Payload
+          ditto Device/Build/Products/Release-iphoneos/OpenZilo.app Payload/OpenZilo.app
+          zip -qry output/OpenZilo-unsigned.ipa Payload
+    artifacts:
+      - output/*.zip
+      - output/*.ipa
+      - output/*.xcresult
