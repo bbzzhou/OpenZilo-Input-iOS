@@ -47,6 +47,9 @@ struct ContentView: View {
 
     var body: some View {
         TabView(selection: $tab) {
+            MemoView(service: model.dictation)
+                .tabItem { Label("Memos", systemImage: "waveform") }
+                .tag(4)
             RingView(model: model)
                 .tabItem { Label(L("ui_tab_ring"), systemImage: "circle.circle") }
                 .tag(0)

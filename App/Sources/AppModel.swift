@@ -38,6 +38,7 @@ final class AppModel {
     }
 
     func becameActive() {
+        dictation.memos.refresh()
         connection.start()
         speechEngines.refreshSystem()
         dictation.refresh()

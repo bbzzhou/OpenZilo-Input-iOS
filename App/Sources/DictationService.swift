@@ -13,11 +13,18 @@ private let dictationLog = Logger(subsystem: "com.openzilo.connect", category: "
 ///
 /// iOS cannot wake the app when the keyboard appears, so while dictation is enabled the app
 /// keeps the ring's live audio subscribed whenever the ring is connected and the model is
-/// installed. Audio is only decoded while the keyboard reports a fresh presence for a
-/// permitted field; otherwise each recording is dropped without being processed.
+/// installed. The foreground Memos tab may explicitly claim one recording.
 @MainActor
 @Observable
 final class DictationService {
+    let memos = MemoBook()
+    private let memoToken = UUID().uuidString
+    var memoReady: Bool { readiness == .ready && !ringAudioClaimed }
+    func retryMemo(_ item: VoiceMemo) async {
+        guard models.isReady else { memos.errorText = "Download the local models in Dictation to retry."; return }
+        await memos.retry(item, engine: local)
+    }
+
     private(set) var enabled: Bool
     private(set) var readiness: RingStatus.Readiness = .ringDisconnected
 
@@ -165,6 +172,7 @@ final class DictationService {
             status = .preparing
         }
         readiness = status
+        if status != .ready || ringAudioClaimed { memos.armed = false }
         publish(RingStatus(readiness: status, deviceName: snapshot.deviceName))
         if status == .ready, warmedEpoch != epoch {
             // Load the models as soon as the ring is usable rather than at the first recording.
@@ -292,7 +300,8 @@ final class DictationService {
             if session.count == 0 {
                 session.abort()
                 endRecordingTask()
-                send(session.token, DictationState(.holdRing))
+                if session.token == memoToken { memos.recording = false; memos.errorText = "No audio received." }
+                else { send(session.token, DictationState(.holdRing)) }
                 return
             }
             dictationLog.info("Ring audio END: packets=\(session.count), missing=\(session.missingFrames)")
@@ -306,10 +315,30 @@ final class DictationService {
     }
 
     private func handleStart(_ start: LiveStart) {
+        if capture?.token == memoToken {
+            memos.recording = false
+            memos.errorText = "Recording interrupted. Please try again."
+        }
         capture?.abort()
         capture = nil
         endRecordingTask()
         if recognition != nil || ringAudioClaimed { return }
+        if memos.armed {
+            memos.armed = false
+            guard memoReady, UIApplication.shared.applicationState == .active,
+                  DictationBridge.presence.read()?.isActive() != true,
+                  start.sampleRate == 16000, (1...2).contains(start.channels) else {
+                memos.errorText = "Cannot start memo. Close the keyboard and try again."
+                return
+            }
+            releaseTask?.cancel()
+            recordingTask = BackgroundTask(name: "Ring memo")
+            let session = LiveCapture(sessionId: start.sessionId, channels: Int(start.channels), token: memoToken, speech: speech)
+            capture = session
+            memos.recording = true
+            session.start(onPreview: { _ in }, onLevel: { _ in })
+            return
+        }
         guard let presence = DictationBridge.presence.read(), presence.isActive() else {
             dictationLog.info("Ring audio ignored: the keyboard is not active in a permitted field")
             return
@@ -353,11 +382,40 @@ final class DictationService {
         session.abort()
         endRecordingTask()
         if capture === session { capture = nil }
-        send(session.token, DictationState(message, failed: true))
+        if session.token == memoToken {
+            memos.recording = false
+            memos.errorText = "Incomplete recording. Please try again."
+        } else { send(session.token, DictationState(message, failed: true)) }
         scheduleRelease(after: Self.idleReleaseSeconds)
     }
 
     private func finalize(_ session: LiveCapture) async {
+        if session.token == memoToken {
+            memos.recording = false
+            memos.busy = true
+            defer {
+                memos.busy = false
+                endRecordingTask()
+                scheduleRelease(after: Self.idleReleaseSeconds)
+            }
+            do {
+                let engine = speech
+                let audio = try await withTimeout(milliseconds: 30_000) { try await session.finish() }
+                let id = try memos.saveAudio(audio.pcm)
+                if engine.needsFinalPass {
+                    let text = try await withTimeout(milliseconds: 75_000) {
+                        try await engine.recognize(audio.pcm, sampleRate: LiveCapture.sampleRate)
+                    }
+                    memos.finish(id, text: text)
+                } else {
+                    memos.finish(id, text: audio.streamingText)
+                }
+            } catch {
+                session.abort()
+                memos.errorText = error.localizedDescription
+            }
+            return
+        }
         send(session.token, DictationState(.recognizing, processing: true))
         let background = BackgroundTask(name: "OpenZilo dictation")
         endRecordingTask()
